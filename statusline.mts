@@ -43,6 +43,7 @@ declare global {
   }
 }
 declare const process: {
+  argv: string[];
   env: Record<string, string | undefined>;
   stdout: { write(s: string): void };
   stderr: { columns?: number };
@@ -50,10 +51,11 @@ declare const process: {
 };
 
 /**
- * Claude Code status line, four rows spread over one width:
- * Line 0: [Opus 5.5 (1M context)]     ≈$17.55     累計 36.2M     71m 14s  e114a7c3
- * Line 1: ● 快取 暖 剩 58m / 1h   ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▱   命中 99.7% 讀 386.2K · 寫 858
- * Line 2: 上下文 ━━━━━──────── 38.7% 387.0K/1M     5h ━─────── 9% 1h 22m     7d ━━━───── 33% 2d 15h
+ * Claude Code status line, four rows spread over one width (labels in English by default;
+ * `--lang zh-TW` or `--lang zh-CN`, or CC_BUNLINE_LANG, switches them to Chinese):
+ * Line 0: [Opus 5.5 (1M context)]     ≈$17.55     Tokens 36.2M     71m 14s  e114a7c3
+ * Line 1: ● Cache warm 58m left / 1h   ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▱   Hit 99.7% read 386.2K · write 858
+ * Line 2: Context ━━━━━──────── 38.7% 387.0K/1M     5h ━─────── 9% 1h 22m     7d ━━━───── 33% 2d 15h
  * Line 3: [Abcdef]          🌿 dasdsaasddasdsaas...          +1file(+3 -1)          ~2files(+2 -2)
  */
 
@@ -600,33 +602,160 @@ export function hitPercent(u: Usage): { value: number; text: string } {
   return { value: tenths / 10, text: `${(tenths / 10).toFixed(1)}%` };
 }
 
-// The engine's miss causes, short enough for the line.
-const MISS_CAUSE_LABELS: Readonly<Record<string, string>> = {
-  ttl_expired_5m: "5m 逾時",
-  ttl_expired_1h: "1h 逾時",
-  system_prompt_changed: "系統提示變更",
-  tools_changed: "工具變更",
-  model_changed: "切換模型",
-  fast_mode_changed: "快速模式變更",
-  cache_scope_or_ttl_changed: "快取設定變更",
-  betas_changed: "測試功能變更",
-  effort_changed: "思考強度變更",
-  thinking_mode_changed: "思考模式變更",
-  thinking_display_changed: "思考顯示變更",
-  auto_mode_changed: "自動模式變更",
-  overage_changed: "超額設定變更",
-  extra_body_changed: "請求參數變更",
-  defer_loading_changed: "延遲載入變更",
-  messages_rewritten: "對話重寫",
-  likely_server_side: "疑為伺服器端",
-  unknown: "原因不明",
+// ── Labels ────────────────────────────────────────────────────────────────────
+
+export type Lang = "en" | "zh-TW" | "zh-CN";
+
+interface Labels {
+  total: string;
+  cache: string;
+  warm: string;
+  cold: string;
+  // The words around a time left: "58m left", "剩 58m".
+  leftBefore: string;
+  leftAfter: string;
+  rewrite: string;
+  hit: string;
+  read: string;
+  write: string;
+  context: string;
+  resetting: string;
+  spend: string;
+  // The engine's miss causes, short enough for the line.
+  causes: Readonly<Record<string, string>>;
+}
+
+const LABELS: Readonly<Record<Lang, Labels>> = {
+  en: {
+    total: "Tokens",
+    cache: "Cache",
+    warm: "warm",
+    cold: "cold",
+    leftBefore: "",
+    leftAfter: "left",
+    rewrite: "rewrite",
+    hit: "Hit",
+    read: "read",
+    write: "write",
+    context: "Context",
+    resetting: "resetting",
+    spend: "Spend",
+    causes: {
+      ttl_expired_5m: "5m TTL expired",
+      ttl_expired_1h: "1h TTL expired",
+      system_prompt_changed: "system prompt changed",
+      tools_changed: "tools changed",
+      model_changed: "model changed",
+      fast_mode_changed: "fast mode changed",
+      cache_scope_or_ttl_changed: "cache settings changed",
+      betas_changed: "betas changed",
+      effort_changed: "effort changed",
+      thinking_mode_changed: "thinking mode changed",
+      thinking_display_changed: "thinking display changed",
+      auto_mode_changed: "auto mode changed",
+      overage_changed: "overage changed",
+      extra_body_changed: "request params changed",
+      defer_loading_changed: "deferred loading changed",
+      messages_rewritten: "messages rewritten",
+      likely_server_side: "likely server-side",
+      unknown: "unknown cause",
+    },
+  },
+  "zh-TW": {
+    total: "累計",
+    cache: "快取",
+    warm: "暖",
+    cold: "冷",
+    leftBefore: "剩",
+    leftAfter: "",
+    rewrite: "重寫",
+    hit: "命中",
+    read: "讀",
+    write: "寫",
+    context: "上下文",
+    resetting: "即將重置",
+    spend: "花費上限",
+    causes: {
+      ttl_expired_5m: "5m 逾時",
+      ttl_expired_1h: "1h 逾時",
+      system_prompt_changed: "系統提示變更",
+      tools_changed: "工具變更",
+      model_changed: "切換模型",
+      fast_mode_changed: "快速模式變更",
+      cache_scope_or_ttl_changed: "快取設定變更",
+      betas_changed: "測試功能變更",
+      effort_changed: "思考強度變更",
+      thinking_mode_changed: "思考模式變更",
+      thinking_display_changed: "思考顯示變更",
+      auto_mode_changed: "自動模式變更",
+      overage_changed: "超額設定變更",
+      extra_body_changed: "請求參數變更",
+      defer_loading_changed: "延遲載入變更",
+      messages_rewritten: "對話重寫",
+      likely_server_side: "疑為伺服器端",
+      unknown: "原因不明",
+    },
+  },
+  "zh-CN": {
+    total: "累计",
+    cache: "缓存",
+    warm: "热",
+    cold: "冷",
+    leftBefore: "剩",
+    leftAfter: "",
+    rewrite: "重写",
+    hit: "命中",
+    read: "读",
+    write: "写",
+    context: "上下文",
+    resetting: "即将重置",
+    spend: "消费上限",
+    causes: {
+      ttl_expired_5m: "5m 超时",
+      ttl_expired_1h: "1h 超时",
+      system_prompt_changed: "系统提示变更",
+      tools_changed: "工具变更",
+      model_changed: "切换模型",
+      fast_mode_changed: "快速模式变更",
+      cache_scope_or_ttl_changed: "缓存设置变更",
+      betas_changed: "测试功能变更",
+      effort_changed: "思考强度变更",
+      thinking_mode_changed: "思考模式变更",
+      thinking_display_changed: "思考显示变更",
+      auto_mode_changed: "自动模式变更",
+      overage_changed: "超额设置变更",
+      extra_body_changed: "请求参数变更",
+      defer_loading_changed: "延迟加载变更",
+      messages_rewritten: "对话重写",
+      likely_server_side: "疑为服务器端",
+      unknown: "原因不明",
+    },
+  },
 };
 
+// A language name as a person writes it: "zh-TW", "zh_tw", "zh-Hant" or "zh-HK" read as
+// Traditional Chinese, any other "zh" as Simplified, everything else as English.
+export function langOf(value: string | undefined): Lang {
+  const v = (value ?? "").trim().toLowerCase().replace(/_/g, "-");
+  if (!v.startsWith("zh")) return "en";
+  return /(tw|hk|mo|hant)/.test(v) ? "zh-TW" : "zh-CN";
+}
+
+// `--lang <x>` or `--lang=<x>` on the command line, else CC_BUNLINE_LANG, else English.
+export function resolveLang(argv: readonly string[], env: string | undefined): Lang {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--lang") return langOf(argv[i + 1]);
+    if (arg.startsWith("--lang=")) return langOf(arg.slice("--lang=".length));
+  }
+  return langOf(env);
+}
+
 // The first cause in words, and how many more there were.
-export function missCause(causes: readonly string[] | undefined): string | undefined {
+export function missCause(causes: readonly string[] | undefined, lang: Lang = "en"): string | undefined {
   const first = causes?.[0];
   if (causes === undefined || first === undefined) return undefined;
-  const label = MISS_CAUSE_LABELS[first] ?? first;
+  const label = LABELS[lang].causes[first] ?? first;
   return causes.length > 1 ? `${label} +${causes.length - 1}` : label;
 }
 
@@ -1227,10 +1356,10 @@ class GitContext {
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
-const RATE_LIMIT_LABELS: ReadonlyArray<[keyof RateLimits, string]> = [
-  ["five_hour", "5h"],
-  ["seven_day", "7d"],
-  ["spend_limit", "花費上限"],
+const RATE_LIMIT_WINDOWS: ReadonlyArray<[keyof RateLimits, (t: Labels) => string]> = [
+  ["five_hour", () => "5h"],
+  ["seven_day", () => "7d"],
+  ["spend_limit", t => t.spend],
 ];
 
 // The fewest columns a row of pieces takes: each piece, two spaces between.
@@ -1240,16 +1369,21 @@ const minWidth = (pieces: string[]): number =>
 type LedgerReading = Awaited<ReturnType<SessionLedger["sync"]>>;
 
 export class StatusLineRenderer {
+  private readonly t: Labels;
+
   constructor(
     private readonly input: StatusInput,
     private readonly nowMs: number = Date.now(),
-  ) {}
+    private readonly lang: Lang = resolveLang(process.argv.slice(2), process.env.CC_BUNLINE_LANG),
+  ) {
+    this.t = LABELS[lang];
+  }
 
   /**
    * Four rows, every one spread over the same width:
-   *   [model]              ≈$cost       累計 tokens          duration  id
-   *   ● 快取 暖 剩 58m / 1h   ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▱▱   命中 99.7% 讀 … · 寫 …
-   *   上下文 ━━━━──── 38.7% 387.0K/1M     5h ━─── 9% 1h 22m     7d ━━── 33% 2d 15h
+   *   [model]              ≈$cost       Tokens 36.2M          duration  id
+   *   ● Cache warm 58m left / 1h   ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▱▱   Hit 99.7% read … · write …
+   *   Context ━━━━──── 38.7% 387.0K/1M     5h ━─── 9% 1h 22m     7d ━━── 33% 2d 15h
    *   [folder]            🌿 branch            +1file(+3 -1)        ~1file(+0 -2)
    * The width is the widest of the first three rows, at most the terminal's. A row that
    * does not fit drops its secondary figures first; the folder and branch names give way
@@ -1309,8 +1443,8 @@ export class StatusLineRenderer {
       const counting = ledger.isCaughtUp ? "" : Ansi.dim("…");
       pieces.push(
         ledger.totals.requests > 0
-          ? `${Ansi.dim("累計 ")}${Ansi.white(compactTokens(total))}${counting}`
-          : `${Ansi.dim("累計 ")}${counting || Ansi.dim("—")}`,
+          ? `${Ansi.dim(`${this.t.total} `)}${Ansi.white(compactTokens(total))}${counting}`
+          : `${Ansi.dim(`${this.t.total} `)}${counting || Ansi.dim("—")}`,
       );
     }
 
@@ -1328,18 +1462,22 @@ export class StatusLineRenderer {
   }
 
   private cacheHead(cache: CacheState): string {
-    const label = Ansi.dim("快取");
+    const label = Ansi.dim(this.t.cache);
     if (cache.state === "warm") {
       const isExpiring = cache.leftMs < 60_000;
       const tone = (t: string) => (isExpiring ? Ansi.bold(Ansi.rgb(Hue.amber, t)) : Ansi.white(t));
-      return `${Ansi.rgb(isExpiring ? Hue.amber : Hue.green, "●")} ${label} ${tone("暖")} ${Ansi.dim("剩")} ${tone(span(cache.leftMs))}${Ansi.dim(` / ${cache.ttl}`)}`;
+      // The time left in its tone, the words around it dim: "剩 58m" or "58m left".
+      const left = [this.t.leftBefore && Ansi.dim(this.t.leftBefore), tone(span(cache.leftMs)), this.t.leftAfter && Ansi.dim(this.t.leftAfter)]
+        .filter(Boolean)
+        .join(" ");
+      return `${Ansi.rgb(isExpiring ? Hue.amber : Hue.green, "●")} ${label} ${tone(this.t.warm)} ${left}${Ansi.dim(` / ${cache.ttl}`)}`;
     }
     if (cache.state === "cold") {
       const amber = (t: string) => Ansi.bold(Ansi.rgb(Hue.amber, t));
       const recache = cache.recacheTokens === undefined
         ? ""
-        : ` ${Ansi.dim("重寫")} ${amber(`≈${Formatter.contextSizePrecise(cache.recacheTokens)}`)}`;
-      return `${Ansi.rgb(Hue.amber, "●")} ${label} ${amber("冷")}${Ansi.dim(` / ${cache.ttl}`)}${recache}`;
+        : ` ${Ansi.dim(this.t.rewrite)} ${amber(`≈${Formatter.contextSizePrecise(cache.recacheTokens)}`)}`;
+      return `${Ansi.rgb(Hue.amber, "●")} ${label} ${amber(this.t.cold)}${Ansi.dim(` / ${cache.ttl}`)}${recache}`;
     }
     return `${Ansi.dim("○")} ${label} ${Ansi.dim("—")}`;
   }
@@ -1347,19 +1485,19 @@ export class StatusLineRenderer {
   // How much of the main conversation's last request the cache served, rounded down.
   private hit(isCompact: boolean): string {
     const usage = this.lastRequest();
-    if (usage === null) return `${Ansi.dim("命中")} ${Ansi.dim("—")}`;
+    if (usage === null) return `${Ansi.dim(this.t.hit)} ${Ansi.dim("—")}`;
 
     const hit = hitPercent(usage);
-    let out = `${Ansi.dim("命中")} ${hit.value >= 80 ? Ansi.white(hit.text) : Ansi.bold(Ansi.rgb(Hue.amber, hit.text))}`;
+    let out = `${Ansi.dim(this.t.hit)} ${hit.value >= 80 ? Ansi.white(hit.text) : Ansi.bold(Ansi.rgb(Hue.amber, hit.text))}`;
 
     // The cause belongs to the latest miss, which may be long past (a rebuild after /compact
     // is no miss): shown only beside a low hit, and only when that miss was the last request.
     const cause = hit.value < 50 && this.isMissFresh()
-      ? missCause(this.input.prompt_cache?.last_miss_cause?.causes ?? undefined)
+      ? missCause(this.input.prompt_cache?.last_miss_cause?.causes ?? undefined, this.lang)
       : undefined;
     if (cause !== undefined) out += ` ${Ansi.rgb(Hue.amber, `· ${cause}`)}`;
     if (!isCompact) {
-      out += ` ${Ansi.dim(`讀 ${Formatter.contextSizePrecise(usage.cacheRead)} · 寫 ${Formatter.contextSizePrecise(usage.cacheWrite)}`)}`;
+      out += ` ${Ansi.dim(`${this.t.read} ${Formatter.contextSizePrecise(usage.cacheRead)} · ${this.t.write} ${Formatter.contextSizePrecise(usage.cacheWrite)}`)}`;
     }
     return out;
   }
@@ -1386,19 +1524,20 @@ export class StatusLineRenderer {
     let ctx: string;
     if (last === null && context_window.used_percentage == null) {
       // No response yet in this window (a new session, or just compacted): nothing to fill.
-      ctx = `${Ansi.dim("上下文")} ${levelBar(0, barCells)} ${Ansi.dim(`— / ${size}`)}`;
+      ctx = `${Ansi.dim(this.t.context)} ${levelBar(0, barCells)} ${Ansi.dim(`— / ${size}`)}`;
     } else {
       // Precise token counts from current_usage when present; else the percentage's estimate.
       const used = last
         ? tokenTotal(last)
         : Math.round((context_window.context_window_size * (context_window.used_percentage ?? 0)) / 100);
       const pct = context_window.context_window_size > 0 ? (used / context_window.context_window_size) * 100 : 0;
-      ctx = `${Ansi.dim("上下文")} ${levelBar(pct, barCells)} ${inLevel(levelOf(pct), `${pct.toFixed(1)}%`)}`;
+      ctx = `${Ansi.dim(this.t.context)} ${levelBar(pct, barCells)} ${inLevel(levelOf(pct), `${pct.toFixed(1)}%`)}`;
       if (!isCompact) ctx += ` ${Ansi.dim(`${Formatter.contextSizePrecise(used)}/${size}`)}`;
     }
 
     const pieces = [ctx];
-    for (const [key, label] of RATE_LIMIT_LABELS) {
+    for (const [key, labelOf] of RATE_LIMIT_WINDOWS) {
+      const label = labelOf(this.t);
       const window = this.input.rate_limits?.[key];
       if (window == null || typeof window.used_percentage !== "number") continue;
       const level = levelOf(window.used_percentage);
@@ -1406,7 +1545,7 @@ export class StatusLineRenderer {
       // Compact, a calm window keeps only its percentage.
       if ((!isCompact || level !== "normal") && typeof window.resets_at === "number") {
         const leftMs = window.resets_at * 1000 - this.nowMs;
-        piece += ` ${Ansi.dim(leftMs > 0 ? span(leftMs) : "即將重置")}`;
+        piece += ` ${Ansi.dim(leftMs > 0 ? span(leftMs) : this.t.resetting)}`;
       }
       pieces.push(piece);
     }

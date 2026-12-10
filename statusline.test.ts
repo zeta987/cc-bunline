@@ -13,6 +13,7 @@ import {
   foldChunk,
   hitPercent,
   missCause,
+  resolveLang,
   span,
   tokenTotal,
   truncateWithEllipsis,
@@ -103,10 +104,26 @@ describe("figures", () => {
   });
 
   test("miss causes read in words, the first one and how many more", () => {
-    expect(missCause(["ttl_expired_1h"])).toBe("1h 逾時");
-    expect(missCause(["tools_changed", "model_changed", "x"])).toBe("工具變更 +2");
+    expect(missCause(["ttl_expired_1h"])).toBe("1h TTL expired");
+    expect(missCause(["tools_changed", "model_changed", "x"])).toBe("tools changed +2");
+    expect(missCause(["ttl_expired_1h"], "zh-TW")).toBe("1h 逾時");
+    expect(missCause(["tools_changed", "model_changed", "x"], "zh-TW")).toBe("工具變更 +2");
+    expect(missCause(["tools_changed"], "zh-CN")).toBe("工具变更");
     expect(missCause(["not_a_known_cause"])).toBe("not_a_known_cause");
     expect(missCause([])).toBeUndefined();
+  });
+
+  test("the language comes from --lang, then CC_BUNLINE_LANG, and is English otherwise", () => {
+    expect(resolveLang([], undefined)).toBe("en");
+    expect(resolveLang([], "zh-TW")).toBe("zh-TW");
+    expect(resolveLang([], "zh_tw")).toBe("zh-TW");
+    expect(resolveLang([], "zh-Hant")).toBe("zh-TW");
+    expect(resolveLang([], "zh-CN")).toBe("zh-CN");
+    expect(resolveLang([], "zh")).toBe("zh-CN");
+    expect(resolveLang([], "ja")).toBe("en");
+    expect(resolveLang(["--lang", "zh-TW"], "zh-CN")).toBe("zh-TW");
+    expect(resolveLang(["--lang=zh-CN"], undefined)).toBe("zh-CN");
+    expect(resolveLang(["--lang=en"], "zh-TW")).toBe("en");
   });
 
   test("the cache is warm only while its expiry is still ahead", () => {
@@ -275,11 +292,50 @@ describe("the status line", () => {
     ...over,
   });
 
-  const render = async (over: Record<string, unknown> = {}, columns = 160) => {
+  // The rows in Traditional Chinese unless a test asks for another language; null leaves it unset.
+  const render = async (over: Record<string, unknown> = {}, columns = 160, lang: string | null = "zh-TW") => {
     process.env.COLUMNS = String(columns);
+    if (lang === null) delete process.env.CC_BUNLINE_LANG;
+    else process.env.CC_BUNLINE_LANG = lang;
     const out = await new StatusLineRenderer(input(over) as never, NOW).render();
     return out.trimEnd().split("\n").map(plain);
   };
+
+  test("labels are in English by default", async () => {
+    const [session, cache, levels] = await render({}, 160, null);
+    expect(session).toContain("≈$17.55");
+    expect(cache).toContain("● Cache warm 58m left / 1h");
+    expect(cache).toContain("Hit 99.7% read 386.2K · write 858");
+    expect(levels).toContain("Context");
+    expect(levels).toContain("38.8% 387.6K/1M");
+    expect([session, cache, levels].join("")).not.toMatch(/[\u3400-\u9fff]/);
+
+    const [, cold] = await render(
+      {
+        prompt_cache: { warm: false, ttl: "1h", expires_at: null, recache_tokens_if_cold: 742_000, last_miss_cause: { causes: ["ttl_expired_1h"] } },
+        context_window: {
+          used_percentage: 74,
+          remaining_percentage: 26,
+          context_window_size: 1_000_000,
+          current_usage: { input_tokens: 500, cache_creation_input_tokens: 650_300, cache_read_input_tokens: 92_100, output_tokens: 900 },
+          total_input_tokens: 742_900,
+          total_output_tokens: 900,
+        },
+      },
+      160,
+      null,
+    );
+    expect(cold).toContain("● Cache cold / 1h rewrite ≈742.0K");
+    expect(cold).toContain("Hit 12.3% · 1h TTL expired");
+  });
+
+  test("Simplified Chinese labels", async () => {
+    const [session, cache, levels] = await render({ session_id: "sid-cn", transcript_path: "" }, 160, "zh-CN");
+    expect(cache).toContain("● 缓存 热 剩 58m / 1h");
+    expect(cache).toContain("命中 99.7% 读 386.2K · 写 858");
+    expect(levels).toContain("上下文");
+    expect(session).not.toContain("累計");
+  });
 
   test("draws the cost, the cache countdown, the hit rate and the levels", async () => {
     const [session, cache, levels] = await render();

@@ -1,6 +1,6 @@
 {
   "name": "cc-bunline",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Multi-line Claude Code statusline for Bun: cost, session tokens, prompt-cache countdown and hit rate, context, rate limits, and git status",
   "type": "module",
   "bin": {

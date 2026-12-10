@@ -4,14 +4,24 @@
 // in any IDE without pulling in `@types/node`, matching the original pattern
 // the author already used for `Bun.spawnSync` and `process.env`.
 
-interface BunFile {
+interface BunBlob {
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+interface BunFile extends BunBlob {
+  readonly size: number;
   exists(): Promise<boolean>;
   text(): Promise<string>;
+  slice(begin: number, end: number): BunBlob;
 }
 
 interface BunCryptoHasher {
   update(data: string): BunCryptoHasher;
   digest(encoding: "hex"): string;
+}
+
+interface BunGlob {
+  scanSync(options: { cwd: string; absolute: boolean; onlyFiles: boolean }): Iterable<string>;
 }
 
 declare const Bun: {
@@ -23,7 +33,15 @@ declare const Bun: {
   file(path: string): BunFile;
   write(path: string, data: string): Promise<number>;
   CryptoHasher: new (algorithm: "sha1") => BunCryptoHasher;
+  Glob: new (pattern: string) => BunGlob;
 };
+
+declare global {
+  interface ImportMeta {
+    // True when this file is the script Bun was asked to run, not a module a test imported.
+    main: boolean;
+  }
+}
 declare const process: {
   env: Record<string, string | undefined>;
   stdout: { write(s: string): void };
@@ -32,11 +50,11 @@ declare const process: {
 };
 
 /**
- * Claude Code status line
- * Line 0: Opus 4.6 (1M context)]  [♥ ♥ ♥ ♥ ♥ 39.9K/1M] 4.0%  🆔 abcd1234
- * Line 1: 💰 $0.00     ⏱️  1m 15s     ⚡ Cached: 0     📝 Uncached: 39.7K
- * Line 2: 🕐 5h 9% (resets in 1h 22m)       📅 7d 35% (resets in 31h 22m)
- * Line 3: [Abcdef]  🌿 dasdsaasddasdsaasddasdsaasddasds... ~2files(+2 -2)
+ * Claude Code status line, four rows spread over one width:
+ * Line 0: [Opus 5.5 (1M context)]     ≈$17.55     累計 36.2M     71m 14s  e114a7c3
+ * Line 1: ● 快取 暖 剩 58m / 1h   ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▱   命中 99.7% 讀 386.2K · 寫 858
+ * Line 2: 上下文 ━━━━━──────── 38.7% 387.0K/1M     5h ━─────── 9% 1h 22m     7d ━━━───── 33% 2d 15h
+ * Line 3: [Abcdef]          🌿 dasdsaasddasdsaas...          +1file(+3 -1)          ~2files(+2 -2)
  */
 
 interface ContextUsage {
@@ -97,6 +115,22 @@ interface RateLimitWindow {
 interface RateLimits {
   five_hour?: RateLimitWindow;
   seven_day?: RateLimitWindow;
+  spend_limit?: RateLimitWindow;
+}
+
+// The main conversation's prompt cache (Claude Code 2.1.251 or later). Timestamps are
+// epoch seconds. Subagents' requests are not in it.
+interface PromptCacheInfo {
+  warm: boolean;
+  caching_observed?: boolean;
+  ttl?: "5m" | "1h";
+  expires_at?: number | null;
+  requests?: number;
+  misses?: number;
+  hit_ratio?: number | null;
+  recache_tokens_if_cold?: number | null;
+  last_miss_at?: number | null;
+  last_miss_cause?: { causes?: string[] } | null;
 }
 
 interface StatusInput {
@@ -113,6 +147,7 @@ interface StatusInput {
   agent?: AgentInfo;
   worktree?: WorktreeInfo;
   rate_limits?: RateLimits;
+  prompt_cache?: PromptCacheInfo;
 }
 
 // ── Visual width helpers ─────────────────────────────────────────────────────
@@ -273,33 +308,49 @@ function padToWidth(s: string, targetWidth: number): string {
   return s + " ".repeat(targetWidth - current);
 }
 
+// One escape sequence at a given position: OSC (links), CSI (colors), or a single-character one.
+const ESCAPE_AT_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;:<=>?]*[@-~]|\x1b[@-_]/y;
+
 /**
  * Truncate `text` so its display width fits within `maxWidth`, appending "..."
  * when truncation occurs. Measures width using `displayWidth()` to correctly
  * handle CJK / emoji characters.
  *
+ * Escape sequences cost no columns and are never split: a colored line is cut
+ * between its visible characters, then closed with a reset and an end of link.
+ *
  * Edge cases:
+ *   • text that fits → returned whole, however small maxWidth is
  *   • maxWidth ≤ 0  → ""
  *   • maxWidth ≤ 3  → "..." sliced to maxWidth (e.g. maxWidth=2 → "..")
  *   • CJK boundary  → stops before a wide char that would overshoot
  */
-function truncateWithEllipsis(text: string, maxWidth: number): string {
+export function truncateWithEllipsis(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
+  if (displayWidth(text) <= maxWidth) return text;
   if (maxWidth <= 3) return "...".slice(0, maxWidth);
-  const fullWidth = displayWidth(text);
-  if (fullWidth <= maxWidth) return text;
 
   const target = maxWidth - 3; // reserve 3 columns for "..."
-  const chars = [...text];
   let result = "";
   let w = 0;
-  for (const ch of chars) {
+  let hasEscapes = false;
+  for (let i = 0; i < text.length; ) {
+    ESCAPE_AT_RE.lastIndex = i;
+    const escape = ESCAPE_AT_RE.exec(text);
+    if (escape) {
+      result += escape[0];
+      i += escape[0].length;
+      hasEscapes = true;
+      continue;
+    }
+    const ch = String.fromCodePoint(text.codePointAt(i) ?? 0x20);
     const cw = displayWidth(ch);
     if (w + cw > target) break;
     result += ch;
     w += cw;
+    i += ch.length;
   }
-  return result + "...";
+  return hasEscapes ? `${result}\x1b[0m\x1b]8;;\x07...` : `${result}...`;
 }
 
 /**
@@ -369,7 +420,33 @@ class Ansi {
   static blue(text: string): string {
     return Ansi.style("1;34", text);
   }
+  static bold(text: string): string {
+    return Ansi.style("1", text);
+  }
+  // A 24-bit color, for the hues the status line shares with the desktop band.
+  static rgb(hex: string, text: string): string {
+    const n = Number.parseInt(hex.slice(1), 16);
+    return Ansi.style(`38;2;${(n >> 16) & 255};${(n >> 8) & 255};${n & 255}`, text);
+  }
 }
+
+// The status line's palette: color marks state, everything at rest stays grey or white.
+const Hue = {
+  claude: "#e0855f",
+  green: "#4cc27a",
+  amber: "#e8a93a",
+  red: "#ec5f58",
+  rest: "#8a8a94",
+  faint: "#55525c",
+} as const;
+
+type Level = "normal" | "warn" | "bad";
+
+const levelOf = (pct: number): Level => (pct >= 90 ? "bad" : pct >= 70 ? "warn" : "normal");
+
+// A figure in its level's color: white at rest, amber from 70%, red from 90%.
+const inLevel = (level: Level, text: string): string =>
+  level === "bad" ? Ansi.rgb(Hue.red, text) : level === "warn" ? Ansi.rgb(Hue.amber, text) : Ansi.white(text);
 
 // ── CWD ───────────────────────────────────────────────────────────────────────
 
@@ -450,6 +527,10 @@ class Formatter {
     const totalSec = Math.floor(ms / 1000);
     const min = Math.floor(totalSec / 60);
     const sec = totalSec % 60;
+    // Past an hour the seconds are noise: "4h 3m", not "243m 0s".
+    if (min >= 60) {
+      return `${Math.floor(min / 60)}h ${min % 60}m`;
+    }
     if (min > 0) {
       return `${min}m ${sec}s`;
     }
@@ -472,42 +553,413 @@ class Formatter {
   }
 }
 
-// ── Progress bar ──────────────────────────────────────────────────────────────
+// ── Cache and token figures ───────────────────────────────────────────────────
 
-class ProgressBar {
-  private static readonly TOTAL = 5;
+export interface Usage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
 
-  static render(pct: number, used: string): string {
-    // Each heart = 20%. Within a slot: <10% consumed = red, 10-20% = yellow half, 20% = empty
-    const slotSize = 100 / ProgressBar.TOTAL; // 20
-    const consumedSlots = Math.min(Math.floor(pct / slotSize), ProgressBar.TOTAL);
-    const remainder = pct % slotSize;
-    const partialSlot = consumedSlots < ProgressBar.TOTAL && remainder >= slotSize / 2 ? 1 : 0;
-    const remainingSlots = ProgressBar.TOTAL - consumedSlots - partialSlot;
+// A token total to three significant figures: 987000 -> "987K", 36159673 -> "36.2M",
+// 1240000000 -> "1.24B". A session runs from thousands of tokens to billions.
+export function compactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1_000) return String(Math.round(n));
+  const units = ["K", "M", "B", "T"];
+  let value = n / 1_000;
+  let unit = 0;
+  // 999.5 would print as "1000": it belongs to the next unit.
+  while (value >= 999.5 && unit < units.length - 1) {
+    value /= 1_000;
+    unit++;
+  }
+  const digits = value < 9.995 ? 2 : value < 99.95 ? 1 : 0;
+  return `${value.toFixed(digits)}${units[unit]}`;
+}
 
-    const color = ProgressBar.heartColor(pct);
-    const parts: string[] = [];
-    if (remainingSlots > 0) {
-      parts.push(color(Array(remainingSlots).fill("♥").join(" ")));
-    }
-    if (partialSlot) {
-      parts.push(Ansi.yellow("♥"));
-    }
-    if (consumedSlots > 0) {
-      parts.push(Ansi.dim(Array(consumedSlots).fill("♡").join(" ")));
-    }
+// How long is left, to the minute: "<1m", "52m", "1h 22m", "31h", "2d 15h".
+export function span(ms: number): string {
+  if (ms < 60_000) return "<1m";
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return minutes % 60 ? `${hours}h ${minutes % 60}m` : `${hours}h`;
+  return hours % 24 ? `${Math.floor(hours / 24)}d ${hours % 24}h` : `${Math.floor(hours / 24)}d`;
+}
 
-    const hearts = parts.join(" ");
-    const pctStr = Ansi.dim(`${pct.toFixed(1)}%`);
+// The share of a request's prompt the cache served, to one decimal and rounded down:
+// 99.78% reads "99.7%", and "100%" only when nothing was written or left uncached.
+export function hitPercent(u: Usage): { value: number; text: string } {
+  const prompt = u.input + u.cacheRead + u.cacheWrite;
+  if (prompt <= 0 || u.cacheRead <= 0) return { value: 0, text: "0%" };
+  if (u.cacheRead >= prompt) return { value: 100, text: "100%" };
+  // Multiply first: (r / p) * 1000 can land a hair under a whole tenth and floor one too low.
+  const tenths = Math.floor((u.cacheRead * 1000) / prompt);
+  return { value: tenths / 10, text: `${(tenths / 10).toFixed(1)}%` };
+}
 
-    return color("[") + hearts + " " + Ansi.dim(used) + color("]") + " " + pctStr;
+// The engine's miss causes, short enough for the line.
+const MISS_CAUSE_LABELS: Readonly<Record<string, string>> = {
+  ttl_expired_5m: "5m 逾時",
+  ttl_expired_1h: "1h 逾時",
+  system_prompt_changed: "系統提示變更",
+  tools_changed: "工具變更",
+  model_changed: "切換模型",
+  fast_mode_changed: "快速模式變更",
+  cache_scope_or_ttl_changed: "快取設定變更",
+  betas_changed: "測試功能變更",
+  effort_changed: "思考強度變更",
+  thinking_mode_changed: "思考模式變更",
+  thinking_display_changed: "思考顯示變更",
+  auto_mode_changed: "自動模式變更",
+  overage_changed: "超額設定變更",
+  extra_body_changed: "請求參數變更",
+  defer_loading_changed: "延遲載入變更",
+  messages_rewritten: "對話重寫",
+  likely_server_side: "疑為伺服器端",
+  unknown: "原因不明",
+};
+
+// The first cause in words, and how many more there were.
+export function missCause(causes: readonly string[] | undefined): string | undefined {
+  const first = causes?.[0];
+  if (causes === undefined || first === undefined) return undefined;
+  const label = MISS_CAUSE_LABELS[first] ?? first;
+  return causes.length > 1 ? `${label} +${causes.length - 1}` : label;
+}
+
+export type CacheState =
+  | { state: "unknown" }
+  // `fraction` is the share of the TTL still left, 0 to 1.
+  | { state: "warm"; leftMs: number; ttl: "5m" | "1h"; fraction: number }
+  | { state: "cold"; ttl: "5m" | "1h"; recacheTokens?: number };
+
+const TTL_MS = { "5m": 5 * 60_000, "1h": 60 * 60_000 } as const;
+
+// Warm only while the expiry is still ahead: the status line may be drawn long after the
+// data was, and `warm` says what was true then.
+export function cacheState(pc: PromptCacheInfo | undefined, nowMs: number): CacheState {
+  if (pc === undefined || pc.caching_observed === false) return { state: "unknown" };
+  const ttl = pc.ttl === "5m" ? "5m" : "1h";
+  const expiresMs = typeof pc.expires_at === "number" ? pc.expires_at * 1000 : undefined;
+  if (pc.warm && expiresMs !== undefined && expiresMs > nowMs) {
+    const leftMs = expiresMs - nowMs;
+    return { state: "warm", leftMs, ttl, fraction: Math.min(1, leftMs / TTL_MS[ttl]) };
+  }
+  const recache = pc.recache_tokens_if_cold;
+  return typeof recache === "number" ? { state: "cold", ttl, recacheTokens: recache } : { state: "cold", ttl };
+}
+
+// ── Session token ledger ──────────────────────────────────────────────────────
+//
+// Claude Code gives the status line no session-wide token count, so this one is read off the
+// session's transcript files: the main conversation's and every subagent's. Each response is
+// written as several lines (one per content block) that repeat its usage, so a response
+// counts once by its `message.id`, the latest line standing. What was read is kept in a file
+// beside the git cache, so each run reads only what was appended since the last.
+
+export interface TokenTotals extends Usage {
+  requests: number;
+}
+
+interface LedgerResponse extends Usage {
+  id: string;
+}
+
+export interface FileLedger {
+  // Bytes already folded in: at a line's start, unless `isSkipping`.
+  offset: number;
+  // True while `offset` stands inside a line longer than one read, which is dropped.
+  isSkipping: boolean;
+  sum: TokenTotals;
+  // The last few responses, oldest first. A later line of one of them replaces its counts.
+  recent: LedgerResponse[];
+}
+
+interface LedgerCache {
+  v: 1;
+  // The main transcript these files belong to: another path is another session.
+  path: string;
+  files: Record<string, FileLedger>;
+}
+
+export const LEDGER_READ_BYTES = 4 * 1024 * 1024;
+// The most one run reads: a long session's history is caught up over a few runs.
+const LEDGER_BUDGET_BYTES = 32 * 1024 * 1024;
+const RECENT_RESPONSES = 4;
+const NEWLINE = 0x0a;
+// Every line that reports usage holds this; the bulk of a transcript does not.
+const USAGE_MARK = '"usage":{';
+const ID_MAX_LENGTH = 128;
+const ledgerDecoder = new TextDecoder();
+
+const emptyTotals = (): TokenTotals => ({ requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+export const emptyFileLedger = (): FileLedger => ({ offset: 0, isSkipping: false, sum: emptyTotals(), recent: [] });
+
+// A whole number that sums exactly, or 0: no line can turn a total into NaN.
+const count = (value: unknown): number =>
+  Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0;
+
+function readResponse(line: string): LedgerResponse | null {
+  let row: unknown;
+  try {
+    row = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (typeof row !== "object" || row === null) return null;
+  const r = row as { type?: unknown; message?: { id?: unknown; usage?: Record<string, unknown> } };
+  if (r.type !== "assistant" || typeof r.message !== "object" || r.message === null) return null;
+  const { id, usage } = r.message;
+  if (typeof id !== "string" || id === "" || id.length > ID_MAX_LENGTH) return null;
+  if (typeof usage !== "object" || usage === null) return null;
+  return {
+    id,
+    input: count(usage.input_tokens),
+    output: count(usage.output_tokens),
+    cacheRead: count(usage.cache_read_input_tokens),
+    cacheWrite: count(usage.cache_creation_input_tokens),
+  };
+}
+
+function countResponse(sum: TokenTotals, recent: LedgerResponse[], response: LedgerResponse): void {
+  const at = recent.findIndex(one => one.id === response.id);
+  const earlier = recent[at];
+  if (earlier === undefined) {
+    sum.requests++;
+  } else {
+    recent.splice(at, 1);
+    sum.input -= earlier.input;
+    sum.output -= earlier.output;
+    sum.cacheRead -= earlier.cacheRead;
+    sum.cacheWrite -= earlier.cacheWrite;
+  }
+  sum.input += response.input;
+  sum.output += response.output;
+  sum.cacheRead += response.cacheRead;
+  sum.cacheWrite += response.cacheWrite;
+  recent.push(response);
+  if (recent.length > RECENT_RESPONSES) recent.shift();
+}
+
+/**
+ * Folds the bytes read at `file.offset` into the file's ledger and answers the ledger after
+ * them; the same object when the bytes complete nothing. Only whole lines count: the offset
+ * moves past the last newline and no further. `isFull` says the read was as long as a read
+ * gets, so a chunk with no newline is a line too long to read rather than one being written.
+ * Never throws, and never changes `file`.
+ */
+export function foldChunk(file: FileLedger, bytes: Uint8Array, isFull: boolean): FileLedger {
+  let start = 0;
+  if (file.isSkipping) {
+    const end = bytes.indexOf(NEWLINE);
+    if (end === -1) return bytes.length === 0 ? file : { ...file, offset: file.offset + bytes.length };
+    start = end + 1;
   }
 
-  private static heartColor(pct: number): (t: string) => string {
-    if (pct <= 40) return Ansi.brightRed;
-    if (pct <= 70) return Ansi.darkRed;
-    return Ansi.darkGray;
+  // 0x0A is no part of any multi-byte UTF-8 sequence, so cutting at newlines splits no character.
+  const last = bytes.lastIndexOf(NEWLINE);
+  if (last < start) {
+    if (start > 0) return { ...file, offset: file.offset + start, isSkipping: false };
+    if (isFull && bytes.length > 0) return { ...file, offset: file.offset + bytes.length, isSkipping: true };
+    return file;
   }
+
+  const text = ledgerDecoder.decode(bytes.subarray(start, last));
+  const sum = { ...file.sum };
+  const recent = [...file.recent];
+  for (let from = 0; ; ) {
+    const mark = text.indexOf(USAGE_MARK, from);
+    if (mark === -1) break;
+    const lineStart = text.lastIndexOf("\n", mark) + 1;
+    const newline = text.indexOf("\n", mark);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const response = readResponse(text.slice(lineStart, lineEnd));
+    if (response !== null) countResponse(sum, recent, response);
+    from = lineEnd + 1;
+  }
+  return { offset: file.offset + last + 1, isSkipping: false, sum, recent };
+}
+
+export function totalsOf(files: Iterable<FileLedger>): TokenTotals {
+  const totals = emptyTotals();
+  for (const file of files) {
+    totals.requests += file.sum.requests;
+    totals.input += file.sum.input;
+    totals.output += file.sum.output;
+    totals.cacheRead += file.sum.cacheRead;
+    totals.cacheWrite += file.sum.cacheWrite;
+  }
+  return totals;
+}
+
+// Every token a response moved, cached or not.
+export const tokenTotal = (t: Usage): number => t.input + t.output + t.cacheRead + t.cacheWrite;
+
+const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const isUsage = (v: unknown): v is Usage => {
+  const u = v as Partial<Usage> | null;
+  return typeof u === "object" && u !== null && isCount(u.input) && isCount(u.output) && isCount(u.cacheRead) && isCount(u.cacheWrite);
+};
+
+// What a cache file holds for one transcript, checked before it is trusted.
+function isFileLedger(v: unknown): v is FileLedger {
+  const f = v as Partial<FileLedger> | null;
+  return typeof f === "object" && f !== null &&
+    isCount(f.offset) && typeof f.isSkipping === "boolean" &&
+    isUsage(f.sum) && isCount(f.sum.requests) &&
+    Array.isArray(f.recent) && f.recent.every(r => isUsage(r) && typeof (r as LedgerResponse).id === "string");
+}
+
+export class SessionLedger {
+  private readonly cachePath: string;
+
+  constructor(
+    sessionId: string | undefined,
+    private readonly transcriptPath: string,
+    private readonly budgetBytes: number = LEDGER_BUDGET_BYTES,
+  ) {
+    const sid = (sessionId ?? "nosession").replace(/[^\w-]/g, "");
+    const rawTmp = process.env.TEMP ?? process.env.TMPDIR ?? "/tmp";
+    const tmp = rawTmp.replace(/\\/g, "/").replace(/\/+$/, "");
+    this.cachePath = `${tmp}/cc-statusline-ledger-${sid}.json`;
+  }
+
+  // The session's totals, and whether every byte of its transcripts has been read. Null
+  // where the session keeps no transcript. Never throws: the status line must still print.
+  async sync(): Promise<{ totals: TokenTotals; isCaughtUp: boolean } | null> {
+    try {
+      return await this.read();
+    } catch {
+      return null;
+    }
+  }
+
+  private async read(): Promise<{ totals: TokenTotals; isCaughtUp: boolean } | null> {
+    if (!this.transcriptPath) return null;
+    const files = await this.load();
+
+    // Each file to read with its length, the main transcript first.
+    const sizes = new Map<string, number>();
+    try {
+      const main = Bun.file(this.transcriptPath);
+      if (await main.exists()) sizes.set(this.transcriptPath, main.size);
+    } catch {
+      // Not written yet: what was read of it stands.
+    }
+    for (const path of this.agentFiles()) {
+      try {
+        const f = Bun.file(path);
+        if (await f.exists()) sizes.set(path, f.size);
+      } catch {
+        // A file that vanished between the scan and the look keeps its old sum.
+      }
+    }
+
+    let hasChanged = false;
+    let isCaughtUp = true;
+    let spent = 0;
+    for (const [path, size] of sizes) {
+      const known = files[path];
+      // A file shorter than what was read of it was written anew: it starts over.
+      let file = known === undefined || size < known.offset ? emptyFileLedger() : known;
+      try {
+        while (file.offset < size) {
+          const length = Math.min(LEDGER_READ_BYTES, size - file.offset);
+          if (spent + length > this.budgetBytes) {
+            isCaughtUp = false;
+            break;
+          }
+          const bytes = new Uint8Array(await Bun.file(path).slice(file.offset, file.offset + length).arrayBuffer());
+          spent += bytes.length;
+          const folded = foldChunk(file, bytes, bytes.length >= LEDGER_READ_BYTES);
+          if (folded === file) break;
+          file = folded;
+        }
+      } catch {
+        // A refused read: the file keeps what was folded before it.
+      }
+      if (file !== known) {
+        files[path] = file;
+        hasChanged = true;
+      }
+      if (!isCaughtUp) break;
+    }
+
+    if (Object.keys(files).length === 0) return null;
+    if (hasChanged) await this.save(files);
+    return { totals: totalsOf(Object.values(files)), isCaughtUp };
+  }
+
+  // Subagent transcripts live in a folder named like the main one, under `subagents`, at any
+  // depth; `journal.jsonl` and other files beside them are not transcripts.
+  private agentFiles(): string[] {
+    const folder = `${this.transcriptPath.replace(/\.jsonl$/, "")}/subagents`;
+    try {
+      return [...new Bun.Glob("**/agent-*.jsonl").scanSync({ cwd: folder, absolute: true, onlyFiles: true })];
+    } catch {
+      // No such folder until the session runs a subagent.
+      return [];
+    }
+  }
+
+  private async load(): Promise<Record<string, FileLedger>> {
+    try {
+      const f = Bun.file(this.cachePath);
+      if (!(await f.exists())) return {};
+      const parsed = JSON.parse(await f.text()) as Partial<LedgerCache> | null;
+      if (parsed?.v !== 1 || parsed.path !== this.transcriptPath || typeof parsed.files !== "object" || parsed.files === null) {
+        return {};
+      }
+      // A file whose entry is not the shape this version writes is read again from its start.
+      const files: Record<string, FileLedger> = {};
+      for (const [path, file] of Object.entries(parsed.files)) {
+        if (isFileLedger(file)) files[path] = file;
+      }
+      return files;
+    } catch {
+      // A cache cut short by a cancelled run reads as none: the files are read again.
+      return {};
+    }
+  }
+
+  private async save(files: Record<string, FileLedger>): Promise<void> {
+    try {
+      const payload: LedgerCache = { v: 1, path: this.transcriptPath, files };
+      await Bun.write(this.cachePath, JSON.stringify(payload));
+    } catch {
+      // Best effort: the next run reads again.
+    }
+  }
+}
+
+// ── Bars and the cache track ──────────────────────────────────────────────────
+
+// A level bar of `cells` characters: filled in the level's color (grey at rest), the rest faint.
+function levelBar(pct: number, cells: number): string {
+  const lit = pct <= 0 ? 0 : Math.min(cells, Math.max(1, Math.round((pct * cells) / 100)));
+  const level = levelOf(pct);
+  const fill = level === "bad" ? Hue.red : level === "warn" ? Hue.amber : Hue.rest;
+  return (lit > 0 ? Ansi.rgb(fill, "━".repeat(lit)) : "") +
+    (cells > lit ? Ansi.rgb(Hue.faint, "─".repeat(cells - lit)) : "");
+}
+
+// The cache's countdown: `cells` cells in four groups, lit up to the time left. Cold, every
+// cell is an amber outline; with no reading, every cell is faint.
+function cacheTrack(cache: CacheState, cells: number): string {
+  const group = cells / 4;
+  const isExpiring = cache.state === "warm" && cache.leftMs < 60_000;
+  const lit = cache.state === "warm" ? Math.min(cells, Math.max(1, Math.ceil(cache.fraction * cells - 1e-9))) : 0;
+  const out: string[] = [];
+  for (let i = 0; i < cells; i++) {
+    if (i > 0 && i % group === 0) out.push(" ");
+    if (cache.state === "cold") out.push(Ansi.rgb(Hue.amber, "▱"));
+    else if (i < lit) out.push(Ansi.rgb(isExpiring ? Hue.amber : Hue.green, "▰"));
+    else out.push(Ansi.rgb(Hue.faint, "▱"));
+  }
+  return out.join("");
 }
 
 // ── Git ───────────────────────────────────────────────────────────────────────
@@ -714,14 +1166,19 @@ class GitContext {
   }
 
   private checkIsRepo(): boolean {
-    const result = Bun.spawnSync(
-      ["git", "-C", this.cwd, "rev-parse", "--git-dir"],
-      {
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
-    return result.exitCode === 0;
+    try {
+      const result = Bun.spawnSync(
+        ["git", "-C", this.cwd, "rev-parse", "--git-dir"],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      return result.exitCode === 0;
+    } catch {
+      // No git on PATH: the folder is drawn as outside a repository.
+      return false;
+    }
   }
 
   /**
@@ -734,16 +1191,20 @@ class GitContext {
   }
 
   private run(args: string[]): string | null {
-    const result = Bun.spawnSync(
-      ["git", "-C", this.cwd, "--no-optional-locks", ...args],
-      {
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    try {
+      const result = Bun.spawnSync(
+        ["git", "-C", this.cwd, "--no-optional-locks", ...args],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
 
-    if (result.exitCode !== 0) return null;
-    return result.stdout.toString().trim();
+      if (result.exitCode !== 0) return null;
+      return result.stdout.toString().trim();
+    } catch {
+      return null;
+    }
   }
 
   private parseDiffStat(output: string): DiffStat {
@@ -766,204 +1227,234 @@ class GitContext {
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
-class StatusLineRenderer {
-  constructor(private readonly input: StatusInput) {}
+const RATE_LIMIT_LABELS: ReadonlyArray<[keyof RateLimits, string]> = [
+  ["five_hour", "5h"],
+  ["seven_day", "7d"],
+  ["spend_limit", "花費上限"],
+];
 
+// The fewest columns a row of pieces takes: each piece, two spaces between.
+const minWidth = (pieces: string[]): number =>
+  pieces.reduce((s, p) => s + displayWidth(p), 0) + Math.max(pieces.length - 1, 0) * 2;
+
+type LedgerReading = Awaited<ReturnType<SessionLedger["sync"]>>;
+
+export class StatusLineRenderer {
+  constructor(
+    private readonly input: StatusInput,
+    private readonly nowMs: number = Date.now(),
+  ) {}
+
+  /**
+   * Four rows, every one spread over the same width:
+   *   [model]              ≈$cost       累計 tokens          duration  id
+   *   ● 快取 暖 剩 58m / 1h   ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▰▰ ▰▰▰▰▱▱   命中 99.7% 讀 … · 寫 …
+   *   上下文 ━━━━──── 38.7% 387.0K/1M     5h ━─── 9% 1h 22m     7d ━━── 33% 2d 15h
+   *   [folder]            🌿 branch            +1file(+3 -1)        ~1file(+0 -2)
+   * The width is the widest of the first three rows, at most the terminal's. A row that
+   * does not fit drops its secondary figures first; the folder and branch names give way
+   * with an ellipsis; anything still too wide is cut at the terminal's edge.
+   */
   async render(): Promise<string> {
-    // ── Collect elements for lines 1–3 first ─────────────────────────────────
-    const line1Elems = this.line1();
-    const line2Elems = this.line2();
-    const line3Elems = this.line3();
+    // Claude Code passes the terminal's width in COLUMNS and keeps two columns on each side.
+    const termCols = Math.max(20, (Number(process.env.COLUMNS) || process.stderr.columns || 120) - 4);
 
-    // ── Decide which lines participate in width equalisation ──────────────────
-    //
-    // The rule:
-    //   • Line 4 uses targetWidth for dynamic truncation but is NOT equalised.
-    //   • Line 1 always participates.
-    //   • Line 2 participates only when current_usage is present (4 elements).
-    //   • Line 3 participates only when it is non-empty.
+    const ledger = await new SessionLedger(this.input.session_id, this.input.transcript_path).sync();
 
-    const hasUsageBreakdown = this.input.context_window.current_usage !== null;
+    // Each row on its own: only a row too wide for the terminal gives up its secondary figures.
+    const full = this.rows(ledger, false);
+    const compact = this.rows(ledger, true);
+    const rows = full.map((row, i) => (minWidth(row) > termCols ? compact[i]! : row));
+    const targetWidth = Math.min(Math.max(...rows.map(minWidth)), termCols);
 
-    interface EqLine { elements: string[]; shouldEqualise: boolean }
-    const candidates: EqLine[] = [
-      { elements: line1Elems, shouldEqualise: true },
-      { elements: line2Elems, shouldEqualise: hasUsageBreakdown },
-      ...(line3Elems.length > 0
-        ? [{ elements: line3Elems, shouldEqualise: true }]
-        : []),
+    rows.push(await this.gitRow(targetWidth));
+
+    return rows
+      .map(r => distributeElements(r, targetWidth))
+      .map(line => (displayWidth(line) > termCols ? truncateWithEllipsis(line, termCols) : line))
+      .join("\n") + "\n";
+  }
+
+  private rows(ledger: LedgerReading, isCompact: boolean): string[][] {
+    return [this.sessionRow(ledger, isCompact), this.cacheRow(isCompact), this.levelsRow(isCompact)];
+  }
+
+  // The last request's token counts; null before the first response and right after
+  // /compact, when Claude Code reports them as null or as all zeros.
+  private lastRequest(): Usage | null {
+    const cu = this.input.context_window.current_usage;
+    if (!cu) return null;
+    const usage: Usage = {
+      input: cu.input_tokens ?? 0,
+      output: cu.output_tokens ?? 0,
+      cacheRead: cu.cache_read_input_tokens ?? 0,
+      cacheWrite: cu.cache_creation_input_tokens ?? 0,
+    };
+    return tokenTotal(usage) > 0 ? usage : null;
+  }
+
+  // The model, what the session has spent (money and tokens), and how long it has run.
+  // Compact, the duration and the session ID go first.
+  private sessionRow(ledger: LedgerReading, isCompact: boolean): string[] {
+    const { model, cost, session_id } = this.input;
+    const pieces = [
+      Ansi.cyan(`[${model.display_name}]`),
+      // A client-side estimate at list price, never the bill: hence the "≈".
+      `${Ansi.dim("≈")}${Ansi.bold(Ansi.rgb(Hue.claude, Formatter.cost(cost.total_cost_usd)))}`,
     ];
 
-    // Minimum width of a line = sum of element widths + 2-space minimum gaps
-    const minWidth = (elems: string[]): number =>
-      elems.reduce((s, e) => s + displayWidth(e), 0) + (elems.length - 1) * 2;
-
-    // Terminal column width — stdout is piped so use stderr (still a TTY),
-    // then fall back to $COLUMNS, then to a conservative 120.
-    const termCols = process.stderr.columns
-      ?? (Number(process.env.COLUMNS) || 120);
-
-    // Target = max minimum width among participating lines, capped at terminal width.
-    // When only 1 line participates, use its own width (not termCols) so that
-    // line 4 truncates to match the actual content width, not the full terminal.
-    const activeMinWidths = candidates
-      .filter(c => c.shouldEqualise)
-      .map(c => minWidth(c.elements));
-    const contentWidth = activeMinWidths.length > 0
-      ? Math.max(...activeMinWidths)
-      : 0;
-    const targetWidth = Math.min(contentWidth || termCols, termCols);
-
-    // ── Line 4 is built AFTER targetWidth so it can truncate to fit ──────────
-    // Line 4 is always left-aligned (verbatim join). Truncation is handled
-    // inside line4() when the content would exceed targetWidth.
-    const raw4 = (await this.line4(targetWidth)).join("  ");
-
-    const buildLine = (c: EqLine): string =>
-      (c.shouldEqualise && targetWidth > 0)
-        ? distributeElements(c.elements, targetWidth)
-        : c.elements.join("  ");
-
-    // ── Build final output ────────────────────────────────────────────────────
-    // Hard-cap every line to termCols as a safety net — prevents physical
-    // wrapping in the fixed-height status area regardless of content width.
-    const outputLines: string[] = [
-      buildLine(candidates[0]!),
-      buildLine(candidates[1]!),
-      ...(line3Elems.length > 0 ? [buildLine(candidates[2]!)] : []),
-      raw4,
-    ].map(line =>
-      displayWidth(line) > termCols
-        ? truncateWithEllipsis(line, termCols) + Ansi.RESET
-        : line
-    );
-
-    return outputLines.join("\n") + "\n";
-  }
-
-  private line1(): string[] {
-    const { model, context_window, session_id } = this.input;
-    const modelLabel = Ansi.cyan(`[${model.display_name}]`);
-    const cu = context_window.current_usage;
-    // Use precise token counts from current_usage when available; fall back to percentage estimate
-    const usedTokens = cu
-      ? cu.input_tokens + cu.cache_creation_input_tokens + cu.cache_read_input_tokens + cu.output_tokens
-      : Math.round((context_window.context_window_size * (context_window.used_percentage ?? 0)) / 100);
-    const precisePct = (usedTokens / context_window.context_window_size) * 100;
-    const usedStr = Formatter.contextSizePrecise(usedTokens);
-    const totalStr = Formatter.contextSize(context_window.context_window_size);
-    const bar = ProgressBar.render(precisePct, `${usedStr}/${totalStr}`);
-
-    const elements: string[] = [modelLabel, bar];
-    if (session_id) {
-      elements.push(Ansi.dim(`🆔 ${session_id.slice(0, 8)}`));
-    }
-    return elements;
-  }
-
-  private line2(): string[] {
-    const { cost, context_window } = this.input;
-    const elements: string[] = [
-      `💰 ${Ansi.orange(Formatter.cost(cost.total_cost_usd))}`,
-      `⏱️  ${Formatter.duration(cost.total_duration_ms)}`,
-    ];
-    const cu = context_window.current_usage;
-    if (cu) {
-      const cached = cu.cache_read_input_tokens;
-      const uncached = cu.input_tokens + cu.cache_creation_input_tokens + cu.output_tokens;
-      elements.push(Ansi.dim(`⚡ Cached: ${Formatter.contextSizePrecise(cached)}`));
-      elements.push(Ansi.dim(`📝 Uncached: ${Formatter.contextSizePrecise(uncached)}`));
-    }
-    return elements;
-  }
-
-  private line3(): string[] {
-    const rl = this.input.rate_limits;
-    if (!rl) return [];
-
-    const elements: string[] = [];
-
-    if (rl.five_hour !== undefined) {
-      elements.push(this.renderRateLimitWindow("🕐 5h", rl.five_hour));
+    if (ledger !== null) {
+      const total = tokenTotal(ledger.totals);
+      // A trailing "…" while the transcripts are still being read: the figure is not final.
+      const counting = ledger.isCaughtUp ? "" : Ansi.dim("…");
+      pieces.push(
+        ledger.totals.requests > 0
+          ? `${Ansi.dim("累計 ")}${Ansi.white(compactTokens(total))}${counting}`
+          : `${Ansi.dim("累計 ")}${counting || Ansi.dim("—")}`,
+      );
     }
 
-    if (rl.seven_day !== undefined) {
-      elements.push(this.renderRateLimitWindow("📅 7d", rl.seven_day));
+    if (!isCompact) {
+      const meta = [Formatter.duration(cost.total_duration_ms), session_id ? session_id.slice(0, 8) : ""];
+      pieces.push(Ansi.dim(meta.filter(Boolean).join("  ")));
+    }
+    return pieces;
+  }
+
+  // The prompt cache: warm or cold and for how long, its countdown, and the last request's hit.
+  private cacheRow(isCompact: boolean): string[] {
+    const cache = cacheState(this.input.prompt_cache, this.nowMs);
+    return [this.cacheHead(cache), cacheTrack(cache, isCompact ? 12 : 24), this.hit(isCompact)];
+  }
+
+  private cacheHead(cache: CacheState): string {
+    const label = Ansi.dim("快取");
+    if (cache.state === "warm") {
+      const isExpiring = cache.leftMs < 60_000;
+      const tone = (t: string) => (isExpiring ? Ansi.bold(Ansi.rgb(Hue.amber, t)) : Ansi.white(t));
+      return `${Ansi.rgb(isExpiring ? Hue.amber : Hue.green, "●")} ${label} ${tone("暖")} ${Ansi.dim("剩")} ${tone(span(cache.leftMs))}${Ansi.dim(` / ${cache.ttl}`)}`;
+    }
+    if (cache.state === "cold") {
+      const amber = (t: string) => Ansi.bold(Ansi.rgb(Hue.amber, t));
+      const recache = cache.recacheTokens === undefined
+        ? ""
+        : ` ${Ansi.dim("重寫")} ${amber(`≈${Formatter.contextSizePrecise(cache.recacheTokens)}`)}`;
+      return `${Ansi.rgb(Hue.amber, "●")} ${label} ${amber("冷")}${Ansi.dim(` / ${cache.ttl}`)}${recache}`;
+    }
+    return `${Ansi.dim("○")} ${label} ${Ansi.dim("—")}`;
+  }
+
+  // How much of the main conversation's last request the cache served, rounded down.
+  private hit(isCompact: boolean): string {
+    const usage = this.lastRequest();
+    if (usage === null) return `${Ansi.dim("命中")} ${Ansi.dim("—")}`;
+
+    const hit = hitPercent(usage);
+    let out = `${Ansi.dim("命中")} ${hit.value >= 80 ? Ansi.white(hit.text) : Ansi.bold(Ansi.rgb(Hue.amber, hit.text))}`;
+
+    // The cause belongs to the latest miss, which may be long past (a rebuild after /compact
+    // is no miss): shown only beside a low hit, and only when that miss was the last request.
+    const cause = hit.value < 50 && this.isMissFresh()
+      ? missCause(this.input.prompt_cache?.last_miss_cause?.causes ?? undefined)
+      : undefined;
+    if (cause !== undefined) out += ` ${Ansi.rgb(Hue.amber, `· ${cause}`)}`;
+    if (!isCompact) {
+      out += ` ${Ansi.dim(`讀 ${Formatter.contextSizePrecise(usage.cacheRead)} · 寫 ${Formatter.contextSizePrecise(usage.cacheWrite)}`)}`;
+    }
+    return out;
+  }
+
+  // Whether the last miss was the last request. `expires_at` is that request's time plus the
+  // TTL, so a miss from before it is an older one. With no expiry (the last response cached
+  // nothing) or a Claude Code that reports no miss time, there is nothing to date it by.
+  private isMissFresh(): boolean {
+    const pc = this.input.prompt_cache;
+    if (pc === undefined || pc.last_miss_at === undefined) return true;
+    if (pc.last_miss_at === null) return false;
+    if (typeof pc.expires_at !== "number") return true;
+    const ttlSec = pc.ttl === "5m" ? 300 : 3600;
+    return pc.last_miss_at >= pc.expires_at - ttlSec - 5;
+  }
+
+  // The context window and the rate-limit windows, each a bar and its figure.
+  private levelsRow(isCompact: boolean): string[] {
+    const { context_window } = this.input;
+    const last = this.lastRequest();
+    const size = Formatter.contextSize(context_window.context_window_size);
+    const barCells = isCompact ? 8 : 12;
+
+    let ctx: string;
+    if (last === null && context_window.used_percentage == null) {
+      // No response yet in this window (a new session, or just compacted): nothing to fill.
+      ctx = `${Ansi.dim("上下文")} ${levelBar(0, barCells)} ${Ansi.dim(`— / ${size}`)}`;
+    } else {
+      // Precise token counts from current_usage when present; else the percentage's estimate.
+      const used = last
+        ? tokenTotal(last)
+        : Math.round((context_window.context_window_size * (context_window.used_percentage ?? 0)) / 100);
+      const pct = context_window.context_window_size > 0 ? (used / context_window.context_window_size) * 100 : 0;
+      ctx = `${Ansi.dim("上下文")} ${levelBar(pct, barCells)} ${inLevel(levelOf(pct), `${pct.toFixed(1)}%`)}`;
+      if (!isCompact) ctx += ` ${Ansi.dim(`${Formatter.contextSizePrecise(used)}/${size}`)}`;
     }
 
-    return elements;
-  }
-
-  private renderRateLimitWindow(label: string, window: RateLimitWindow): string {
-    const pctStr = `${window.used_percentage.toFixed(0)}%`;
-    const resets = Formatter.timeUntil(window.resets_at);
-    return `${label} ${this.colorizeRateLimit(pctStr, window.used_percentage)}${Ansi.dim(` (resets in ${resets})`)}`;
-  }
-
-  private colorizeRateLimit(text: string, pct: number): string {
-    if (pct >= 90) return Ansi.red(text);
-    if (pct >= 70) return Ansi.yellow(text);
-    return Ansi.green(text);
+    const pieces = [ctx];
+    for (const [key, label] of RATE_LIMIT_LABELS) {
+      const window = this.input.rate_limits?.[key];
+      if (window == null || typeof window.used_percentage !== "number") continue;
+      const level = levelOf(window.used_percentage);
+      let piece = `${Ansi.dim(label)} ${levelBar(window.used_percentage, isCompact ? 5 : 8)} ${inLevel(level, `${window.used_percentage.toFixed(0)}%`)}`;
+      // Compact, a calm window keeps only its percentage.
+      if ((!isCompact || level !== "normal") && typeof window.resets_at === "number") {
+        const leftMs = window.resets_at * 1000 - this.nowMs;
+        piece += ` ${Ansi.dim(leftMs > 0 ? span(leftMs) : "即將重置")}`;
+      }
+      pieces.push(piece);
+    }
+    return pieces;
   }
 
   /**
-   * Build line 4 with dynamic truncation of root / branch names.
+   * The git row, spread over the same width as the rows above it.
    *
-   * Scenario 1 — no .git:  [root] left-aligned, no truncation.
-   * Scenario 2 — clean repo (no staged/modified/untracked):
-   *   If [root] + 🌿 branch fits within targetWidth → no truncation.
-   *   Otherwise → truncate root and branch 50/50 with "..." ellipsis.
-   * Scenario 3 — dirty repo (staged / modified / untracked present):
-   *   Staged and modified stats are NEVER truncated.
-   *   Remaining space is split: branch 80%, root 20%.
+   * No .git: [folder] alone, never cut.
+   * Otherwise [folder], 🌿 branch, then the staged and the modified figures, each its own
+   * piece. The figures are never cut. When the row is too wide, the folder and branch names
+   * give way with an ellipsis: 50/50 in a clean repo, 20% folder / 80% branch in a dirty one,
+   * a side that needs less handing the rest to the other.
    */
-  private async line4(targetWidth: number): Promise<string[]> {
+  private async gitRow(targetWidth: number): Promise<string[]> {
     const cwd = this.input.workspace.current_dir;
     const repoName = CwdFormatter.shorten(cwd);
     const cache = new GitCache(this.input.session_id, cwd);
     const git = new GitContext(cwd, cache);
     const snap = await git.snapshot();
 
-    // ── Scenario 1: no .git — show [root] only, no truncation ────────────────
     if (!snap.isRepo) {
       return [Ansi.white(`[${repoName}]`)];
     }
 
     const parts = git.renderParts(snap);
-    const isDirty = parts.stagedStr !== null || parts.modifiedStr !== null;
+    const stats = [parts.stagedStr, parts.modifiedStr].filter((s): s is string => s !== null);
+    const isDirty = stats.length > 0;
 
-    // Layout: [root]  🌿 branch[ staged][ modified]
-    //         ^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    //         elem 1  elem 2 (combined git status string)
-    // The 2 elements are joined with "  " (2 spaces) — always left-aligned.
-    const BRACKET_W = 2;   // "[" + "]"
-    const GAP_W = 2;       // gap between [root] and git-status
+    const BRACKET_W = 2; // "[" + "]"
     const BR_PREFIX = "🌿 ";
-    const BR_PREFIX_W = displayWidth(BR_PREFIX);
-
-    // Staged/modified are part of the git-status string, prefixed by 1 space each
-    const stagedInternal = parts.stagedStr ? 1 + displayWidth(parts.stagedStr) : 0;
-    const modifiedInternal = parts.modifiedStr ? 1 + displayWidth(parts.modifiedStr) : 0;
-
-    // Overhead = everything except rootText and branchText
-    const overhead = BRACKET_W + GAP_W + BR_PREFIX_W + stagedInternal + modifiedInternal;
+    const gaps = (1 + stats.length) * 2; // two spaces at least between every two pieces
+    const overhead = BRACKET_W + displayWidth(BR_PREFIX) + gaps + stats.reduce((s, x) => s + displayWidth(x), 0);
     const available = targetWidth - overhead;
 
     const rootTextW = displayWidth(repoName);
     const branchTextW = displayWidth(parts.branchText);
-    const needed = rootTextW + branchTextW;
 
     let finalRoot = repoName;
     let finalBranch = parts.branchText;
 
-    // Only truncate when the line would exceed targetWidth
-    if (targetWidth > 0 && needed > available) {
-      const weight = isDirty ? 0.8 : 0.5; // branch weight
+    if (targetWidth > 0 && rootTextW + branchTextW > available) {
+      const weight = isDirty ? 0.8 : 0.5; // the branch's share
       let branchBudget = Math.max(Math.floor(available * weight), 0);
       let rootBudget = Math.max(available - branchBudget, 0);
 
-      // Redistribute surplus: if one side doesn't need its full budget,
-      // give the remainder to the other side.
+      // A side that needs less than its share hands the rest to the other.
       if (branchTextW < branchBudget) {
         branchBudget = branchTextW;
         rootBudget = Math.max(available - branchBudget, 0);
@@ -976,30 +1467,25 @@ class StatusLineRenderer {
       finalRoot = truncateWithEllipsis(repoName, rootBudget);
     }
 
-    // ── Assemble: 2 elements, left-aligned ──────────────────────────────────
     const cwdLabel = snap.remoteUrl
       ? hyperlink(snap.remoteUrl, Ansi.white(`[${finalRoot}]`))
       : Ansi.white(`[${finalRoot}]`);
 
     const branchLabel = Ansi.yellow(`${BR_PREFIX}${finalBranch}`);
-    let gitStr = parts.branchUrl
-      ? hyperlink(parts.branchUrl, branchLabel)
-      : branchLabel;
+    const branch = parts.branchUrl ? hyperlink(parts.branchUrl, branchLabel) : branchLabel;
 
-    if (parts.stagedStr) gitStr += ` ${parts.stagedStr}`;
-    if (parts.modifiedStr) gitStr += ` ${parts.modifiedStr}`;
-
-    return [cwdLabel, gitStr];
+    return [cwdLabel, branch, ...stats];
   }
-
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
-try {
-  const raw = await Bun.stdin.text();
-  const input = JSON.parse(raw) as StatusInput;
-  process.stdout.write(await new StatusLineRenderer(input).render());
-} catch {
-  // Silently fail — a crashed statusline is worse than an empty one.
+if (import.meta.main) {
+  try {
+    const raw = await Bun.stdin.text();
+    const input = JSON.parse(raw) as StatusInput;
+    process.stdout.write(await new StatusLineRenderer(input).render());
+  } catch {
+    // Silently fail — a crashed statusline is worse than an empty one.
+  }
 }

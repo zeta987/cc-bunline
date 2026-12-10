@@ -1,0 +1,52 @@
+# Publishes to npm when a version tag (v0.2.0, ...) is pushed. It authenticates with npm's
+# trusted publishing (OIDC): no token is stored anywhere. The package's trusted publisher on
+# npmjs.com must name this repository and this file, publish.yml.
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Test
+        run: bun test
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install -g npm@latest
+
+      - name: Check the tag against package.json
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json version ${version}"
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      # A version already on npm (published by hand) is skipped, not failed.
+      - name: Publish
+        run: |
+          if npm view "cc-bunline@${VERSION}" version > /dev/null 2>&1; then
+            echo "cc-bunline@${VERSION} is already on npm; nothing to publish."
+          else
+            npm publish --access public
+          fi

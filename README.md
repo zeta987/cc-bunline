@@ -26,7 +26,7 @@ On a narrow terminal the secondary figures (token read/write counts, context siz
 
 The token total is not part of Claude Code's status-line data: cc-bunline reads it, read-only, off the session's transcript files (the main conversation's and every subagent's), counting each response once. It keeps what it has read in a small file in your temp folder, so each run reads only what was appended.
 
-![screenshot](https://raw.githubusercontent.com/zeta987/cc-bunline/main/assets/screenshot-en.jpg)
+![screenshot](https://raw.githubusercontent.com/zeta987/cc-bunline/main/assets/screenshot.png)
 
 ## Requirements
 

@@ -26,7 +26,7 @@ Bun 专用的 Claude Code 多行状态栏 —— 在终端底部实时显示模�
 
 累计 Token 不在 Claude Code 传给状态栏的数据中，因此 cc-bunline 会以只读方式从会话的 transcript 文件（主对话与所有子代理）汇总，每个响应只计一次。已读进度保存在临时文件夹的一个小文件中，之后每次只读取新增部分。
 
-![截图](https://raw.githubusercontent.com/zeta987/cc-bunline/main/assets/screenshot-zh.jpg)
+![截图](https://raw.githubusercontent.com/zeta987/cc-bunline/main/assets/screenshot.png)
 
 ## 环境要求
 

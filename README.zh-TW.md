@@ -26,7 +26,7 @@ Bun 專屬的 Claude Code 多行狀態列—在終端機中顯示模型資訊、
 
 累計 token 不在 Claude Code 傳給狀態列的資料裡，所以 cc-bunline 會唯讀地從 session 的 transcript 檔（主對話與所有子代理）加總，每個回應只算一次。讀過的進度存在暫存資料夾的一個小檔案，之後每次只讀新增的部分。
 
-![截圖](https://raw.githubusercontent.com/zeta987/cc-bunline/main/assets/screenshot-zh.jpg)
+![截圖](https://raw.githubusercontent.com/zeta987/cc-bunline/main/assets/screenshot.png)
 
 ## 系統需求
 
